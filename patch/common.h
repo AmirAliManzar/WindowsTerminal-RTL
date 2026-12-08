@@ -324,6 +324,14 @@ namespace Microsoft::Console::Render::Atlas
         uint8_t level = 0;
     };
 
+    inline constexpr bool isStrongRTL(const char32_t ch) noexcept
+    {
+        return (ch >= 0x0590 && ch <= 0x05FF) || // Hebrew
+            (ch >= 0x0600 && ch <= 0x08FF && !(ch >= 0x0660 && ch <= 0x0669) && !(ch >= 0x06F0 && ch <= 0x06F9)) || // Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic, Arabic Ext (excluding weak digits)
+            (ch >= 0xFB1D && ch <= 0xFDFF) || (ch >= 0xFE70 && ch <= 0xFEFC) || // Presentation Forms (excluding BOM 0xFEFF)
+            ch == 0x200F || ch == 0x202B || ch == 0x202E || ch == 0x2067;
+    }
+
     // Returns the first strong directional character of a string, or 0 if there
     // is none. Used to implement UBA rules P2/P3 for GetParagraphReadingDirection.
     constexpr char32_t firstStrongDirectional(const wchar_t* text, const size_t length) noexcept
@@ -342,11 +350,7 @@ namespace Microsoft::Console::Render::Atlas
                 return ch;
             }
             // RTL strong (R / AL), plus the explicit RTL controls.
-            if ((ch >= 0x0590 && ch <= 0x05FF) || // Hebrew
-                (ch >= 0x0600 && ch <= 0x07BF) || // Arabic, Syriac, Thaana, N'Ko
-                (ch >= 0x08A0 && ch <= 0x08FF) || // Arabic Extended-A
-                (ch >= 0xFB1D && ch <= 0xFDFF) || (ch >= 0xFE70 && ch <= 0xFEFF) ||
-                ch == 0x200F || ch == 0x202B || ch == 0x202E || ch == 0x2067 || ch == 0x2069)
+            if (isStrongRTL(ch))
             {
                 return ch;
             }
@@ -354,13 +358,80 @@ namespace Microsoft::Console::Render::Atlas
         return 0;
     }
 
-    inline constexpr bool isStrongRTL(const char32_t ch) noexcept
+    // Fast pre-check to skip AnalyzeBidi completely on pure-LTR rows.
+    inline constexpr bool mayContainBidi(const wchar_t* text, const size_t length) noexcept
     {
-        return (ch >= 0x0590 && ch <= 0x05FF) || // Hebrew
-            (ch >= 0x0600 && ch <= 0x07BF) || // Arabic, Syriac, Thaana, N'Ko
-            (ch >= 0x08A0 && ch <= 0x08FF) || // Arabic Extended-A
-            (ch >= 0xFB1D && ch <= 0xFDFF) || (ch >= 0xFE70 && ch <= 0xFEFF) ||
-            ch == 0x200F || ch == 0x202B || ch == 0x202E || ch == 0x2067 || ch == 0x2069;
+        for (size_t i = 0; i < length; ++i)
+        {
+            const auto ch = text[i];
+            if ((ch >= 0x0590 && ch <= 0x08FF) ||
+                (ch >= 0x200E && ch <= 0x200F) ||
+                (ch >= 0x202A && ch <= 0x202E) ||
+                (ch >= 0x2066 && ch <= 0x2069) ||
+                (ch >= 0xFB1D && ch <= 0xFDFF) ||
+                (ch >= 0xFE70 && ch <= 0xFEFC))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // UBA Rule L4: mirror paired brackets and directional symbols on odd bidi levels.
+    inline constexpr wchar_t mirrorBidiChar(const wchar_t ch) noexcept
+    {
+        switch (ch)
+        {
+        case L'(': return L')';
+        case L')': return L'(';
+        case L'<': return L'>';
+        case L'>': return L'<';
+        case L'[': return L']';
+        case L']': return L'[';
+        case L'{': return L'}';
+        case L'}': return L'{';
+        case 0x00AB: return 0x00BB; // « <-> »
+        case 0x00BB: return 0x00AB;
+        case 0x2039: return 0x203A; // ‹ <-> ›
+        case 0x203A: return 0x2039;
+        case 0x2264: return 0x2265; // ≤ <-> ≥
+        case 0x2265: return 0x2264;
+        case 0x226A: return 0x226B; // ≪ <-> ≫
+        case 0x226B: return 0x226A;
+        case 0x2282: return 0x2283; // ⊂ <-> ⊃
+        case 0x2283: return 0x2282;
+        case 0x2286: return 0x2287; // ⊆ <-> ⊇
+        case 0x2287: return 0x2286;
+        case 0x2308: return 0x2309; // ⌈ <-> ⌉
+        case 0x2309: return 0x2308;
+        case 0x230A: return 0x230B; // ⌊ <-> ⌋
+        case 0x230B: return 0x230A;
+        case 0x27E8: return 0x27E9; // ⟨ <-> ⟩
+        case 0x27E9: return 0x27E8;
+        case 0x27EA: return 0x27EB; // ⟪ <-> ⟫
+        case 0x27EB: return 0x27EA;
+        case 0x3008: return 0x3009; // 〈 <-> 〉
+        case 0x3009: return 0x3008;
+        case 0x300A: return 0x300B; // 《 <-> 》
+        case 0x300B: return 0x300A;
+        case 0x300C: return 0x300D; // 「 <-> 」
+        case 0x300D: return 0x300C;
+        case 0x300E: return 0x300F; // 『 <-> 』
+        case 0x300F: return 0x300E;
+        case 0x3010: return 0x3011; // 【 <-> 】
+        case 0x3011: return 0x3010;
+        case 0x3014: return 0x3015; // 〔 <-> 〕
+        case 0x3015: return 0x3014;
+        case 0xFF08: return 0xFF09; // （ <-> ）
+        case 0xFF09: return 0xFF08;
+        case 0xFF1C: return 0xFF1E; // ＜ <-> ＞
+        case 0xFF1E: return 0xFF1C;
+        case 0xFF3B: return 0xFF3D; // ［ <-> ］
+        case 0xFF3D: return 0xFF3B;
+        case 0xFF5B: return 0xFF5D; // ｛ <-> ｝
+        case 0xFF5D: return 0xFF5B;
+        default: return ch;
+        }
     }
 
     enum class GraphicsAPI

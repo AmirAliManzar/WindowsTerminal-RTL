@@ -529,6 +529,7 @@ try
     // Due to the current IRenderEngine interface (that wasn't refactored yet) we need to assemble
     // the current buffer line first as the remaining function operates on whole lines of text.
     {
+        const auto attrBeg = _api.bufferLine.size();
         for (const auto& cluster : clusters)
         {
             for (auto ch : cluster.GetText())
@@ -542,6 +543,21 @@ try
                 _api.bufferLineColumn.emplace_back(columnEnd);
             }
             columnEnd += gsl::narrow_cast<u16>(cluster.GetColumns());
+        }
+
+        const auto attrEnd = _api.bufferLine.size();
+        if (attrEnd > attrBeg)
+        {
+            if (!_api.bufferLineAttrs.empty() &&
+                _api.bufferLineAttrs.back().attributes == _api.attributes &&
+                _api.bufferLineAttrs.back().end == attrBeg)
+            {
+                _api.bufferLineAttrs.back().end = attrEnd;
+            }
+            else
+            {
+                _api.bufferLineAttrs.emplace_back(attrBeg, attrEnd, _api.attributes);
+            }
         }
 
         _api.bufferLineColumn.emplace_back(columnEnd);
@@ -708,11 +724,9 @@ try
         WI_SetFlagIf(attributes, FontRelevantAttributes::Bold, textAttributes.IsBold(renderSettings.GetRenderMode(RenderSettings::Mode::IntenseIsBold)));
         WI_SetFlagIf(attributes, FontRelevantAttributes::Italic, textAttributes.IsItalic());
 
-        if (_api.attributes != attributes)
-        {
-            _flushBufferLine();
-        }
-
+        // Do not flush mid-row on Bold/Italic transitions: _api.bufferLineAttrs
+        // records per-range font attributes so the entire row is buffered for
+        // whole-line BiDi analysis and reordering before shaping.
         _api.currentBackground = gsl::narrow_cast<u32>(bg);
         _api.currentForeground = gsl::narrow_cast<u32>(fg);
         _api.currentUnderlineColor = gsl::narrow_cast<u32>(ul);
@@ -822,9 +836,13 @@ void AtlasEngine::_recreateCellCountDependentResources()
     _api.bufferLine = std::vector<wchar_t>{};
     _api.bufferLine.reserve(projectedTextSize);
     _api.bufferLineColumn.reserve(projectedTextSize + 1);
+    _api.bufferLineAttrs.clear();
 
     _api.analysisResults = std::vector<TextAnalysisSinkResult>{};
     _api.bidiLevels = std::vector<BidiLevelRange>{};
+    _api.rowBidiLevels.clear();
+    _api.rowBidiLevels.reserve(projectedTextSize);
+    _api.rowHasBidi = false;
     _api.clusterMap = Buffer<u16>{ projectedTextSize };
     _api.textProps = Buffer<DWRITE_SHAPING_TEXT_PROPERTIES>{ projectedTextSize };
     _api.glyphIndices = Buffer<u16>{ projectedGlyphSize };
@@ -863,9 +881,14 @@ void AtlasEngine::_flushBufferLine()
         return;
     }
 
-    const auto cleanup = wil::scope_exit([this]() noexcept {
+    const auto savedAttributes = _api.attributes;
+    const auto cleanup = wil::scope_exit([this, savedAttributes]() noexcept {
         _api.bufferLine.clear();
         _api.bufferLineColumn.clear();
+        _api.bufferLineAttrs.clear();
+        _api.rowBidiLevels.clear();
+        _api.rowHasBidi = false;
+        _api.attributes = savedAttributes;
     });
 
     // This would seriously blow us up otherwise.
@@ -874,50 +897,126 @@ void AtlasEngine::_flushBufferLine()
     const auto builtinGlyphs = _p.s->font->builtinGlyphs;
     const auto beg = _api.bufferLine.data();
     const auto len = _api.bufferLine.size();
-    size_t segmentBeg = 0;
-    size_t segmentEnd = 0;
-    bool custom = false;
 
-    while (segmentBeg < len)
+    // Whole-row Unicode Bidirectional Algorithm (UBA) analysis.
+    // Running AnalyzeBidi ONCE across the entire row (instead of per-font or
+    // per-complexity fragment) ensures spaces, punctuation, digits, and embedded
+    // LTR words between RTL words all receive their true UBA resolved levels,
+    // so both letters AND word order are laid out in full RTL.
+    _api.rowBidiLevels.clear();
+    _api.rowHasBidi = false;
+    if (BidiUnicodeWordOrder && mayContainBidi(beg, len))
     {
-        segmentEnd = segmentBeg;
-        do
+        // Trim leading indentation spaces and trailing empty terminal padding
+        // spaces from the BiDi span so terminal margins/indentation stay pinned
+        // while all interior spaces and punctuation participate fully in UBA.
+        size_t contentBeg = 0;
+        while (contentBeg < len && beg[contentBeg] == L' ')
         {
-            auto i = segmentEnd;
-            char32_t codepoint = beg[i++];
-            if (til::is_leading_surrogate(codepoint) && i < len)
-            {
-                codepoint = til::combine_surrogates(codepoint, beg[i++]);
-            }
-
-            const auto c = (builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(codepoint)) || BuiltinGlyphs::IsSoftFontChar(codepoint);
-            if (custom != c)
-            {
-                break;
-            }
-
-            segmentEnd = i;
-        } while (segmentEnd < len);
-
-        if (segmentBeg != segmentEnd)
+            ++contentBeg;
+        }
+        size_t contentEnd = len;
+        while (contentEnd > contentBeg && beg[contentEnd - 1] == L' ')
         {
-            if (custom)
-            {
-                _mapBuiltinGlyphs(segmentBeg, segmentEnd);
-            }
-            else
-            {
-                _mapRegularText(segmentBeg, segmentEnd);
-            }
+            --contentEnd;
         }
 
-        segmentBeg = segmentEnd;
-        custom = !custom;
+        if (contentEnd > contentBeg)
+        {
+            _api.bidiLevels.clear();
+            _api.analysisResults.clear();
+
+            TextAnalysisSource analysisSource{ _p.userLocaleName.c_str(), beg, gsl::narrow<UINT32>(len) };
+            TextAnalysisSink analysisSink{ _api.analysisResults, _api.bidiLevels };
+            THROW_IF_FAILED(_p.textAnalyzer->AnalyzeBidi(
+                &analysisSource,
+                gsl::narrow<UINT32>(contentBeg),
+                gsl::narrow<UINT32>(contentEnd - contentBeg),
+                &analysisSink));
+
+            _api.rowBidiLevels.assign(len, 0);
+            for (const auto& b : _api.bidiLevels)
+            {
+                const auto rangeEnd = std::min<size_t>(static_cast<size_t>(b.textPosition) + b.textLength, len);
+                for (size_t i = b.textPosition; i < rangeEnd; ++i)
+                {
+                    _api.rowBidiLevels[i] = b.level;
+                }
+                if (b.level & 1)
+                {
+                    _api.rowHasBidi = true;
+                }
+            }
+
+            // UBA Rule L4: mirror paired brackets and directional symbols on odd
+            // (RTL) levels before shaping. Builtin box-drawing glyphs are left
+            // untouched so TUI borders stay intact.
+            if (_api.rowHasBidi)
+            {
+                for (size_t i = contentBeg; i < contentEnd; ++i)
+                {
+                    if (_api.rowBidiLevels[i] & 1)
+                    {
+                        const auto ch = _api.bufferLine[i];
+                        if (!((builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(ch)) || BuiltinGlyphs::IsSoftFontChar(ch)))
+                        {
+                            _api.bufferLine[i] = mirrorBidiChar(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& attrRun : _api.bufferLineAttrs)
+    {
+        _api.attributes = attrRun.attributes;
+        size_t segmentBeg = attrRun.beg;
+        size_t segmentEnd = attrRun.beg;
+        bool custom = false;
+
+        while (segmentBeg < attrRun.end)
+        {
+            segmentEnd = segmentBeg;
+            do
+            {
+                auto i = segmentEnd;
+                char32_t codepoint = beg[i++];
+                if (til::is_leading_surrogate(codepoint) && i < attrRun.end)
+                {
+                    codepoint = til::combine_surrogates(codepoint, beg[i++]);
+                }
+
+                const auto c = (builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(codepoint)) || BuiltinGlyphs::IsSoftFontChar(codepoint);
+                if (custom != c)
+                {
+                    break;
+                }
+
+                segmentEnd = i;
+            } while (segmentEnd < attrRun.end);
+
+            if (segmentBeg != segmentEnd)
+            {
+                if (custom)
+                {
+                    _mapBuiltinGlyphs(segmentBeg, segmentEnd);
+                }
+                else
+                {
+                    _mapRegularText(segmentBeg, segmentEnd);
+                }
+            }
+
+            segmentBeg = segmentEnd;
+            custom = !custom;
+        }
     }
 
     // The row is fully shaped now. If any of it turned out to be RTL, reorder the
     // whole row from logical to visual order (Unicode bidi rule L2). For rows
     // without RTL content this returns immediately without modifying anything.
+    if (_api.rowHasBidi)
     {
         auto& row = *_p.rows[_api.lastPaintBufferLineCoord.y];
         _applyBidiVisualOrder(row, _api.lastPaintBufferLineCoord.y);
@@ -980,6 +1079,7 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
     sized.reserve(row.clusters.size());
 
     u8 minOdd = 0xff;
+    size_t mappingIdx = 0;
     for (const auto& c : row.clusters)
     {
         if (c.level & 1)
@@ -987,16 +1087,33 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
             minOdd = std::min(minOdd, c.level);
         }
         IDWriteFontFace2* face = nullptr;
-        for (const auto& m : row.mappings)
+        while (mappingIdx < row.mappings.size() && row.mappings[mappingIdx].glyphsTo <= c.glyphsFrom)
         {
-            if (c.glyphsFrom >= m.glyphsFrom && c.glyphsFrom < m.glyphsTo)
+            ++mappingIdx;
+        }
+        if (mappingIdx < row.mappings.size() && c.glyphsFrom >= row.mappings[mappingIdx].glyphsFrom && c.glyphsFrom < row.mappings[mappingIdx].glyphsTo)
+        {
+            face = row.mappings[mappingIdx].fontFace.get();
+        }
+        else
+        {
+            for (const auto& m : row.mappings)
             {
-                face = m.fontFace.get();
-                break;
+                if (c.glyphsFrom >= m.glyphsFrom && c.glyphsFrom < m.glyphsTo)
+                {
+                    face = m.fontFace.get();
+                    break;
+                }
             }
         }
         sized.push_back(ClusterWithFont{ c.glyphsFrom, c.glyphsTo, c.colBeg, c.colEnd, c.level, face });
     }
+
+    // Capture the starting visual column BEFORE Rule L2 reverses `sized`.
+    // Reading sized.front().colBeg after reversal would pick the last logical
+    // cluster's column and shift the cursor and colour planes off to the right.
+    const auto width = static_cast<size_t>(std::max<til::CoordType>(_p.s->viewportCellCount.x, 0));
+    u16 visualCol = sized.empty() ? 0 : static_cast<u16>(std::min(static_cast<size_t>(sized.front().colBeg), width));
 
     // Unicode bidi rule L2: from the highest level down to the lowest odd one,
     // reverse every contiguous sequence of clusters at or above that level.
@@ -1077,17 +1194,12 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
     newColors.reserve(row.colors.size());
     newMappings.reserve(row.mappings.size());
 
-    const auto width = static_cast<size_t>(std::max<til::CoordType>(_p.s->viewportCellCount.x, 0));
     // Start from the identity so columns no cluster covered keep their position.
     row.columnToVisual.assign(width, 0);
     for (size_t col = 0; col < width; ++col)
     {
         row.columnToVisual[col] = gsl::narrow_cast<u16>(col);
     }
-
-    // `visualCol` walks the row left to right as we emit, so we learn where each
-    // logical column ended up.
-    u16 visualCol = sized.empty() ? 0 : static_cast<u16>(std::min(static_cast<size_t>(sized.front().colBeg), width));
 
     for (const auto& c : sized)
     {
@@ -1131,7 +1243,10 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
         const auto end = std::min(static_cast<size_t>(c.colEnd), width);
         for (size_t col = beg; col < end; ++col)
         {
-            row.columnToVisual[col] = visualCol++;
+            if (visualCol < width)
+            {
+                row.columnToVisual[col] = visualCol++;
+            }
         }
     }
 
@@ -1164,8 +1279,11 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
                     std::copy_n(p, cells, scratch.begin());
                     for (size_t col = 0; col < cells; ++col)
                     {
-                        const auto visual = static_cast<size_t>(row.columnToVisual[col >> shift]) << shift;
-                        p[visual] = scratch[col];
+                        const auto visual = (static_cast<size_t>(row.columnToVisual[col >> shift]) << shift) + (col & ((size_t{ 1 } << shift) - 1));
+                        if (visual < cells)
+                        {
+                            p[visual] = scratch[col];
+                        }
                     }
                 }
 
@@ -1245,13 +1363,18 @@ void AtlasEngine::_mapRegularText(size_t offBeg, size_t offEnd)
                         row.glyphAdvances.emplace_back(static_cast<f32>(glyphAdvance));
                         row.glyphOffsets.emplace_back();
                         row.colors.emplace_back(fg);
-                        // Unshaped text is always level 0, but it still needs a
-                        // cluster record so that L2 can reorder across it.
-                        row.clusters.emplace_back(ShapedRow::VisualCluster{ glyphsFrom,
-                                                                           glyphsFrom + 1,
-                                                                           gsl::narrow_cast<u16>(col1),
-                                                                           gsl::narrow_cast<u16>(col2),
-                                                                           0 });
+                        if (_api.rowHasBidi)
+                        {
+                            // Simple characters (spaces, punctuation, digits, Latin) still
+                            // carry their whole-row resolved UBA level so L2 reorders whole
+                            // words and embedded runs properly.
+                            const auto level = _api.rowBidiLevels[idx + i];
+                            row.clusters.emplace_back(ShapedRow::VisualCluster{ glyphsFrom,
+                                                                               glyphsFrom + 1,
+                                                                               gsl::narrow_cast<u16>(col1),
+                                                                               gsl::narrow_cast<u16>(col2),
+                                                                               level });
+                        }
                     }
                 }
                 else
@@ -1299,9 +1422,13 @@ void AtlasEngine::_mapBuiltinGlyphs(size_t offBeg, size_t offEnd)
     {
         const auto col = _api.bufferLineColumn[i];
         row.colors.emplace_back(colors[static_cast<size_t>(col) << shift]);
-        // Box drawing is inherently LTR and always one cell wide.
-        const auto g = gsl::narrow_cast<u32>(initialIndicesCount + (i - offBeg));
-        row.clusters.emplace_back(ShapedRow::VisualCluster{ g, g + 1, gsl::narrow_cast<u16>(col), gsl::narrow_cast<u16>(col + 1), 0 });
+        if (_api.rowHasBidi)
+        {
+            // Box drawing is inherently LTR and always one cell wide, keeping TUI
+            // borders and corners pinned to their terminal columns.
+            const auto g = gsl::narrow_cast<u32>(initialIndicesCount + (i - offBeg));
+            row.clusters.emplace_back(ShapedRow::VisualCluster{ g, g + 1, gsl::narrow_cast<u16>(col), gsl::narrow_cast<u16>(col + 1), 0 });
+        }
     }
 
     row.mappings.emplace_back(nullptr, gsl::narrow_cast<u32>(initialIndicesCount), gsl::narrow_cast<u32>(row.glyphIndices.size()));
@@ -1363,186 +1490,188 @@ void AtlasEngine::_mapCharacters(const wchar_t* text, const u32 textLength, u32*
 void AtlasEngine::_mapComplex(IDWriteFontFace2* mappedFontFace, u32 idx, u32 length, ShapedRow& row)
 {
     _api.analysisResults.clear();
-    _api.bidiLevels.clear();
 
     TextAnalysisSource analysisSource{ _p.userLocaleName.c_str(), _api.bufferLine.data(), gsl::narrow<UINT32>(_api.bufferLine.size()) };
     TextAnalysisSink analysisSink{ _api.analysisResults, _api.bidiLevels };
 
-    // AnalyzeBidi is the call that actually reports SetBidiLevel. AnalyzeScript
-    // only reports SetScriptAnalysis - it never runs the bidi algorithm. Verified
-    // empirically: for "سلام" AnalyzeScript alone yields 1 script run and 0 bidi
-    // levels, so without this call every cluster would come back level 0 and L2
-    // would never reorder anything.
-    THROW_IF_FAILED(_p.textAnalyzer->AnalyzeBidi(&analysisSource, idx, length, &analysisSink));
     THROW_IF_FAILED(_p.textAnalyzer->AnalyzeScript(&analysisSource, idx, length, &analysisSink));
 
     for (const auto& a : _api.analysisResults)
     {
-        // The resolved bidi level for this script run. Script runs and bidi runs
-        // are both partitions of the same text, so the level of the run's first
-        // character is the level that applies to it.
-        u8 level = 0;
-        for (const auto& b : _api.bidiLevels)
+        // Intersect each script run with the whole-row resolved bidi levels so
+        // every sub-run passed to GetGlyphs/GetGlyphPlacements has both a uniform
+        // script and a uniform bidi level (e.g. digits at level 2 are never merged
+        // into an adjacent level-1 space).
+        const auto runEnd = a.textPosition + a.textLength;
+        for (u32 subPos = a.textPosition; subPos < runEnd;)
         {
-            if (a.textPosition >= b.textPosition && a.textPosition < b.textPosition + b.textLength)
+            const u8 level = _api.rowHasBidi ? _api.rowBidiLevels[subPos] : 0;
+            u32 subEnd = runEnd;
+            if (_api.rowHasBidi)
             {
-                level = b.level;
-                break;
+                subEnd = subPos + 1;
+                while (subEnd < runEnd && _api.rowBidiLevels[subEnd] == level)
+                {
+                    ++subEnd;
+                }
             }
-        }
-        // LOCAL BUILD ADAPTATION (WindowsTerminal-RTL): this has to agree with
-        // _applyBidiVisualOrder. RTL placements put each following glyph at a
-        // negative x, which only works if the clusters get reversed as well;
-        // the renderer accumulates advances left to right. Asking for RTL
-        // placements while keeping the typed word order scatters the letters -
-        // "سلام خوبی؟" came out as "؟ی‌بوخـ م‌الس". See BidiUnicodeWordOrder.
-        const BOOL isRTL = (BidiUnicodeWordOrder && (level & 1)) ? TRUE : FALSE;
+            const u32 subLen = subEnd - subPos;
 
-        u32 actualGlyphCount = 0;
+            // LOCAL BUILD ADAPTATION (WindowsTerminal-RTL): this has to agree with
+            // _applyBidiVisualOrder. RTL placements put each following glyph at a
+            // negative x, which only works if the clusters get reversed as well;
+            // the renderer accumulates advances left to right.
+            const BOOL isRTL = (BidiUnicodeWordOrder && (level & 1)) ? TRUE : FALSE;
+
+            u32 actualGlyphCount = 0;
 
 #pragma warning(push)
 #pragma warning(disable : 26494) // Variable '...' is uninitialized. Always initialize an object (type.5).
-        // None of these variables need to be initialized.
-        // features/featureRangeLengths are marked _In_reads_opt_(featureRanges).
-        // featureRanges is only > 0 when we also initialize all these variables.
-        DWRITE_TYPOGRAPHIC_FEATURES feature;
-        const DWRITE_TYPOGRAPHIC_FEATURES* features;
-        u32 featureRangeLengths;
+            // None of these variables need to be initialized.
+            // features/featureRangeLengths are marked _In_reads_opt_(featureRanges).
+            // featureRanges is only > 0 when we also initialize all these variables.
+            DWRITE_TYPOGRAPHIC_FEATURES feature;
+            const DWRITE_TYPOGRAPHIC_FEATURES* features;
+            u32 featureRangeLengths;
 #pragma warning(pop)
-        u32 featureRanges = 0;
+            u32 featureRanges = 0;
 
-        if (!_p.s->font->fontFeatures.empty())
-        {
-            // Direct2D, why is this mutable?         Why?
+            if (!_p.s->font->fontFeatures.empty())
+            {
+                // Direct2D, why is this mutable?         Why?
 #pragma warning(suppress : 26492) // Don't use const_cast to cast away const or volatile (type.3).
-            feature.features = const_cast<DWRITE_FONT_FEATURE*>(_p.s->font->fontFeatures.data());
-            feature.featureCount = gsl::narrow_cast<u32>(_p.s->font->fontFeatures.size());
-            features = &feature;
-            featureRangeLengths = a.textLength;
-            featureRanges = 1;
-        }
+                feature.features = const_cast<DWRITE_FONT_FEATURE*>(_p.s->font->fontFeatures.data());
+                feature.featureCount = gsl::narrow_cast<u32>(_p.s->font->fontFeatures.size());
+                features = &feature;
+                featureRangeLengths = subLen;
+                featureRanges = 1;
+            }
 
-        if (_api.clusterMap.size() <= a.textLength)
-        {
-            _api.clusterMap = Buffer<u16>{ static_cast<size_t>(a.textLength) + 1 };
-            _api.textProps = Buffer<DWRITE_SHAPING_TEXT_PROPERTIES>{ a.textLength };
-        }
+            if (_api.clusterMap.size() <= subLen)
+            {
+                _api.clusterMap = Buffer<u16>{ static_cast<size_t>(subLen) + 1 };
+                _api.textProps = Buffer<DWRITE_SHAPING_TEXT_PROPERTIES>{ subLen };
+            }
 
-        for (auto retry = 0;;)
-        {
-            const auto hr = _p.textAnalyzer->GetGlyphs(
-                /* textString          */ _api.bufferLine.data() + a.textPosition,
-                /* textLength          */ a.textLength,
+            for (auto retry = 0;;)
+            {
+                const auto hr = _p.textAnalyzer->GetGlyphs(
+                    /* textString          */ _api.bufferLine.data() + subPos,
+                    /* textLength          */ subLen,
+                    /* fontFace            */ mappedFontFace,
+                    /* isSideways          */ false,
+                    /* isRightToLeft       */ isRTL,
+                    /* scriptAnalysis      */ &a.analysis,
+                    /* localeName          */ _p.userLocaleName.c_str(),
+                    /* numberSubstitution  */ nullptr,
+                    /* features            */ &features,
+                    /* featureRangeLengths */ &featureRangeLengths,
+                    /* featureRanges       */ featureRanges,
+                    /* maxGlyphCount       */ gsl::narrow_cast<u32>(_api.glyphIndices.size()),
+                    /* clusterMap          */ _api.clusterMap.data(),
+                    /* textProps           */ _api.textProps.data(),
+                    /* glyphIndices        */ _api.glyphIndices.data(),
+                    /* glyphProps          */ _api.glyphProps.data(),
+                    /* actualGlyphCount    */ &actualGlyphCount);
+
+                if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && ++retry < 8)
+                {
+                    // Grow factor 1.5x.
+                    auto size = _api.glyphIndices.size();
+                    size = size + (size >> 1);
+                    // Overflow check.
+                    Expects(size > _api.glyphIndices.size());
+                    _api.glyphIndices = Buffer<u16>{ size };
+                    _api.glyphProps = Buffer<DWRITE_SHAPING_GLYPH_PROPERTIES>{ size };
+                    continue;
+                }
+
+                THROW_IF_FAILED(hr);
+                break;
+            }
+
+            if (_api.glyphAdvances.size() < actualGlyphCount)
+            {
+                // Grow the buffer by at least 1.5x and at least of `actualGlyphCount` items.
+                // The 1.5x growth ensures we don't reallocate every time we need 1 more slot.
+                auto size = _api.glyphAdvances.size();
+                size = size + (size >> 1);
+                size = std::max<size_t>(size, actualGlyphCount);
+                _api.glyphAdvances = Buffer<f32>{ size };
+                _api.glyphOffsets = Buffer<DWRITE_GLYPH_OFFSET>{ size };
+            }
+
+            THROW_IF_FAILED(_p.textAnalyzer->GetGlyphPlacements(
+                /* textString          */ _api.bufferLine.data() + subPos,
+                /* clusterMap          */ _api.clusterMap.data(),
+                /* textProps           */ _api.textProps.data(),
+                /* textLength          */ subLen,
+                /* glyphIndices        */ _api.glyphIndices.data(),
+                /* glyphProps          */ _api.glyphProps.data(),
+                /* glyphCount          */ actualGlyphCount,
                 /* fontFace            */ mappedFontFace,
+                /* fontEmSize          */ _p.s->font->fontSize,
                 /* isSideways          */ false,
                 /* isRightToLeft       */ isRTL,
                 /* scriptAnalysis      */ &a.analysis,
                 /* localeName          */ _p.userLocaleName.c_str(),
-                /* numberSubstitution  */ nullptr,
                 /* features            */ &features,
                 /* featureRangeLengths */ &featureRangeLengths,
                 /* featureRanges       */ featureRanges,
-                /* maxGlyphCount       */ gsl::narrow_cast<u32>(_api.glyphIndices.size()),
-                /* clusterMap          */ _api.clusterMap.data(),
-                /* textProps           */ _api.textProps.data(),
-                /* glyphIndices        */ _api.glyphIndices.data(),
-                /* glyphProps          */ _api.glyphProps.data(),
-                /* actualGlyphCount    */ &actualGlyphCount);
+                /* glyphAdvances       */ _api.glyphAdvances.data(),
+                /* glyphOffsets        */ _api.glyphOffsets.data()));
 
-            if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && ++retry < 8)
+            _api.clusterMap[subLen] = gsl::narrow_cast<u16>(actualGlyphCount);
+
+            const auto shift = gsl::narrow_cast<u8>(row.lineRendition != LineRendition::SingleWidth);
+            const auto colors = _p.foregroundBitmap.begin() + _p.colorBitmapRowStride * _api.lastPaintBufferLineCoord.y;
+            const auto glyphsRowBase = gsl::narrow_cast<u32>(row.glyphIndices.size());
+            auto prevCluster = _api.clusterMap[0];
+            size_t beg = 0;
+
+            for (size_t i = 1; i <= subLen; ++i)
             {
-                // Grow factor 1.5x.
-                auto size = _api.glyphIndices.size();
-                size = size + (size >> 1);
-                // Overflow check.
-                Expects(size > _api.glyphIndices.size());
-                _api.glyphIndices = Buffer<u16>{ size };
-                _api.glyphProps = Buffer<DWRITE_SHAPING_GLYPH_PROPERTIES>{ size };
-                continue;
+                const auto nextCluster = _api.clusterMap[i];
+                if (prevCluster == nextCluster)
+                {
+                    continue;
+                }
+
+                const size_t col1 = _api.bufferLineColumn[subPos + beg];
+                const size_t col2 = _api.bufferLineColumn[subPos + i];
+                const auto fg = colors[col1 << shift];
+
+                const auto expectedAdvance = (col2 - col1) * _p.s->font->cellSize.x;
+                f32 actualAdvance = 0;
+                for (auto j = prevCluster; j < nextCluster; ++j)
+                {
+                    actualAdvance += _api.glyphAdvances[j];
+                }
+                _api.glyphAdvances[nextCluster - 1] += expectedAdvance - actualAdvance;
+
+                row.colors.insert(row.colors.end(), nextCluster - prevCluster, fg);
+
+                if (_api.rowHasBidi)
+                {
+                    // One record per grapheme cluster, carrying the resolved bidi level so
+                    // that L2 can reorder clusters (and never individual glyphs) later.
+                    row.clusters.emplace_back(ShapedRow::VisualCluster{ glyphsRowBase + gsl::narrow_cast<u32>(prevCluster),
+                                                                       glyphsRowBase + gsl::narrow_cast<u32>(nextCluster),
+                                                                       gsl::narrow_cast<u16>(col1),
+                                                                       gsl::narrow_cast<u16>(col2),
+                                                                       level });
+                }
+
+                prevCluster = nextCluster;
+                beg = i;
             }
 
-            THROW_IF_FAILED(hr);
-            break;
+            row.glyphIndices.insert(row.glyphIndices.end(), _api.glyphIndices.begin(), _api.glyphIndices.begin() + actualGlyphCount);
+            row.glyphAdvances.insert(row.glyphAdvances.end(), _api.glyphAdvances.begin(), _api.glyphAdvances.begin() + actualGlyphCount);
+            row.glyphOffsets.insert(row.glyphOffsets.end(), _api.glyphOffsets.begin(), _api.glyphOffsets.begin() + actualGlyphCount);
+
+            subPos = subEnd;
         }
-
-        if (_api.glyphAdvances.size() < actualGlyphCount)
-        {
-            // Grow the buffer by at least 1.5x and at least of `actualGlyphCount` items.
-            // The 1.5x growth ensures we don't reallocate every time we need 1 more slot.
-            auto size = _api.glyphAdvances.size();
-            size = size + (size >> 1);
-            size = std::max<size_t>(size, actualGlyphCount);
-            _api.glyphAdvances = Buffer<f32>{ size };
-            _api.glyphOffsets = Buffer<DWRITE_GLYPH_OFFSET>{ size };
-        }
-
-        THROW_IF_FAILED(_p.textAnalyzer->GetGlyphPlacements(
-            /* textString          */ _api.bufferLine.data() + a.textPosition,
-            /* clusterMap          */ _api.clusterMap.data(),
-            /* textProps           */ _api.textProps.data(),
-            /* textLength          */ a.textLength,
-            /* glyphIndices        */ _api.glyphIndices.data(),
-            /* glyphProps          */ _api.glyphProps.data(),
-            /* glyphCount          */ actualGlyphCount,
-            /* fontFace            */ mappedFontFace,
-            /* fontEmSize          */ _p.s->font->fontSize,
-            /* isSideways          */ false,
-            /* isRightToLeft       */ isRTL,
-            /* scriptAnalysis      */ &a.analysis,
-            /* localeName          */ _p.userLocaleName.c_str(),
-            /* features            */ &features,
-            /* featureRangeLengths */ &featureRangeLengths,
-            /* featureRanges       */ featureRanges,
-            /* glyphAdvances       */ _api.glyphAdvances.data(),
-            /* glyphOffsets        */ _api.glyphOffsets.data()));
-
-        _api.clusterMap[a.textLength] = gsl::narrow_cast<u16>(actualGlyphCount);
-
-        const auto shift = gsl::narrow_cast<u8>(row.lineRendition != LineRendition::SingleWidth);
-        const auto colors = _p.foregroundBitmap.begin() + _p.colorBitmapRowStride * _api.lastPaintBufferLineCoord.y;
-        // Row-relative base of this run's glyphs, so cluster glyph ranges can be
-        // recorded in row space.
-        const auto glyphsRowBase = gsl::narrow_cast<u32>(row.glyphIndices.size());
-        auto prevCluster = _api.clusterMap[0];
-        size_t beg = 0;
-
-        for (size_t i = 1; i <= a.textLength; ++i)
-        {
-            const auto nextCluster = _api.clusterMap[i];
-            if (prevCluster == nextCluster)
-            {
-                continue;
-            }
-
-            const size_t col1 = _api.bufferLineColumn[a.textPosition + beg];
-            const size_t col2 = _api.bufferLineColumn[a.textPosition + i];
-            const auto fg = colors[col1 << shift];
-
-            const auto expectedAdvance = (col2 - col1) * _p.s->font->cellSize.x;
-            f32 actualAdvance = 0;
-            for (auto j = prevCluster; j < nextCluster; ++j)
-            {
-                actualAdvance += _api.glyphAdvances[j];
-            }
-            _api.glyphAdvances[nextCluster - 1] += expectedAdvance - actualAdvance;
-
-            row.colors.insert(row.colors.end(), nextCluster - prevCluster, fg);
-
-            // One record per grapheme cluster, carrying the resolved bidi level so
-            // that L2 can reorder clusters (and never individual glyphs) later.
-            row.clusters.emplace_back(ShapedRow::VisualCluster{ glyphsRowBase + gsl::narrow_cast<u32>(prevCluster),
-                                                               glyphsRowBase + gsl::narrow_cast<u32>(nextCluster),
-                                                               gsl::narrow_cast<u16>(col1),
-                                                               gsl::narrow_cast<u16>(col2),
-                                                               level });
-
-            prevCluster = nextCluster;
-            beg = i;
-        }
-
-        row.glyphIndices.insert(row.glyphIndices.end(), _api.glyphIndices.begin(), _api.glyphIndices.begin() + actualGlyphCount);
-        row.glyphAdvances.insert(row.glyphAdvances.end(), _api.glyphAdvances.begin(), _api.glyphAdvances.begin() + actualGlyphCount);
-        row.glyphOffsets.insert(row.glyphOffsets.end(), _api.glyphOffsets.begin(), _api.glyphOffsets.begin() + actualGlyphCount);
     }
 }
 
@@ -1583,6 +1712,7 @@ void AtlasEngine::_mapReplacementCharacter(u32 from, u32 to, ShapedRow& row)
 
     while (pos < to)
     {
+        const auto charPos = pos;
         const auto col2 = _api.bufferLineColumn[++pos];
         if (col1 == col2)
         {
@@ -1593,12 +1723,15 @@ void AtlasEngine::_mapReplacementCharacter(u32 from, u32 to, ShapedRow& row)
         row.glyphAdvances.emplace_back(static_cast<f32>((col2 - col1) * _p.s->font->cellSize.x));
         row.glyphOffsets.emplace_back();
         row.colors.emplace_back(colors[static_cast<size_t>(col1) << shift]);
-        // Unmapped characters are rendered LTR, one cell per cluster.
-        row.clusters.emplace_back(ShapedRow::VisualCluster{ gsl::narrow_cast<u32>(row.glyphIndices.size() - 1),
-                                                           gsl::narrow_cast<u32>(row.glyphIndices.size()),
-                                                           gsl::narrow_cast<u16>(col1),
-                                                           gsl::narrow_cast<u16>(col2),
-                                                           0 });
+        if (_api.rowHasBidi)
+        {
+            const auto level = _api.rowBidiLevels[charPos];
+            row.clusters.emplace_back(ShapedRow::VisualCluster{ gsl::narrow_cast<u32>(row.glyphIndices.size() - 1),
+                                                               gsl::narrow_cast<u32>(row.glyphIndices.size()),
+                                                               gsl::narrow_cast<u16>(col1),
+                                                               gsl::narrow_cast<u16>(col2),
+                                                               level });
+        }
 
         col1 = col2;
     }

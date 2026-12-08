@@ -91,11 +91,11 @@ patch/utf8-console-codepage.patch
 
 Rows containing no right-to-left cluster at all are left untouched, so lines of only English text or numbers render bit-for-bit as before.
 
-### Only part of the bidi algorithm
+### Full row-wide Unicode BiDi
 
-Rule L2 is implemented, which is what reorders whole words, and paragraph direction is decided by the Unicode rules P2/P3: a row is right-to-left when its *first* strong character is right-to-left, and left-to-right otherwise. A line that starts with a Latin prompt is therefore a left-to-right paragraph: the prompt keeps its place on the left, and any Persian, Arabic or Hebrew after it is a right-to-left run nested inside it, laid out the way a browser or a text editor lays out mixed content. A line that starts with Persian is a right-to-left paragraph and runs from the right. Where neutral characters such as spaces settle is resolved by DirectWrite from that paragraph direction.
+`AnalyzeBidi` runs once across the entire row (across font fallbacks, `GetTextComplexity` simple runs, and bold/italic attribute transitions), with paragraph direction decided by Unicode rules P2/P3: a row is right-to-left when its *first* strong character is right-to-left, and left-to-right otherwise. Leading indentation spaces and trailing empty terminal padding cells stay pinned, while every interior space, punctuation mark, number, and embedded LTR word receives its true resolved UBA embedding level.
 
-Not implemented here: bracket mirroring and number shaping (L3/L4), so mixed content such as `ABC سلام 123` may put the digits in the wrong place. This is a deliberate stopping point rather than an oversight: each rule has to be correct on its own before it is layered on.
+Rule L2 reorders whole runs and words across all resolved levels (including level-2 embedded English words and numbers inside RTL sentences), and Rule L4 mirrors paired brackets and directional symbols (`()`, `[]`, `{}`, `<>`, etc.) on odd levels. Box-drawing glyphs remain pinned at level 0 so TUI borders stay intact. A line that starts with a Latin prompt keeps the prompt on the left while any Hebrew, Arabic, or Persian after it lays out in full right-to-left word and letter order.
 
 ### How it was verified
 

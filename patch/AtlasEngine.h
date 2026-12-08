@@ -140,12 +140,22 @@ namespace Microsoft::Console::Render::Atlas
             bool enableTransparentBackground = false;
             AntialiasingMode antialiasingMode = DefaultAntialiasingMode;
 
+            struct BufferLineAttrRun
+            {
+                size_t beg = 0;
+                size_t end = 0;
+                FontRelevantAttributes attributes = FontRelevantAttributes::None;
+            };
+
             std::vector<wchar_t> bufferLine;
             std::vector<u16> bufferLineColumn;
+            std::vector<BufferLineAttrRun> bufferLineAttrs;
 
             std::array<Buffer<DWRITE_FONT_AXIS_VALUE>, 4> textFormatAxes;
             std::vector<TextAnalysisSinkResult> analysisResults;
             std::vector<BidiLevelRange> bidiLevels;
+            std::vector<u8> rowBidiLevels;
+            bool rowHasBidi = false;
             Buffer<u16> clusterMap;
             Buffer<DWRITE_SHAPING_TEXT_PROPERTIES> textProps;
             Buffer<u16> glyphIndices;
