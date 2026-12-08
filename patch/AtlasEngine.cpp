@@ -899,69 +899,114 @@ void AtlasEngine::_flushBufferLine()
     const auto len = _api.bufferLine.size();
 
     // Whole-row Unicode Bidirectional Algorithm (UBA) analysis.
-    // Running AnalyzeBidi ONCE across the entire row (instead of per-font or
+    // Running AnalyzeBidi across the entire row (instead of per-font or
     // per-complexity fragment) ensures spaces, punctuation, digits, and embedded
     // LTR words between RTL words all receive their true UBA resolved levels,
     // so both letters AND word order are laid out in full RTL.
+    //
+    // To keep tables and multi-column TUI layouts intact, we split the row into
+    // independent BiDi segments at:
+    //   1. Builtin box-drawing / soft-font glyphs (│, ┃, ║, ├, ┤, ┼, etc.),
+    //   2. ASCII pipe '|' (Markdown/SQL tables and shell pipes),
+    //   3. Runs of 3+ consecutive spaces (space-aligned tables like ls/ps/docker).
+    // Each segment gets its own P2/P3 paragraph direction and leading/trailing
+    // space trimming, so columns never flip across borders and RTL punctuation
+    // never leaks into an adjacent LTR column.
     _api.rowBidiLevels.clear();
     _api.rowHasBidi = false;
     if (BidiUnicodeWordOrder && mayContainBidi(beg, len))
     {
-        // Trim leading indentation spaces and trailing empty terminal padding
-        // spaces from the BiDi span so terminal margins/indentation stay pinned
-        // while all interior spaces and punctuation participate fully in UBA.
-        size_t contentBeg = 0;
-        while (contentBeg < len && beg[contentBeg] == L' ')
-        {
-            ++contentBeg;
-        }
-        size_t contentEnd = len;
-        while (contentEnd > contentBeg && beg[contentEnd - 1] == L' ')
-        {
-            --contentEnd;
-        }
+        _api.rowBidiLevels.assign(len, 0);
 
-        if (contentEnd > contentBeg)
-        {
-            _api.bidiLevels.clear();
-            _api.analysisResults.clear();
-
-            TextAnalysisSource analysisSource{ _p.userLocaleName.c_str(), beg, gsl::narrow<UINT32>(len) };
-            TextAnalysisSink analysisSink{ _api.analysisResults, _api.bidiLevels };
-            THROW_IF_FAILED(_p.textAnalyzer->AnalyzeBidi(
-                &analysisSource,
-                gsl::narrow<UINT32>(contentBeg),
-                gsl::narrow<UINT32>(contentEnd - contentBeg),
-                &analysisSink));
-
-            _api.rowBidiLevels.assign(len, 0);
-            for (const auto& b : _api.bidiLevels)
+        const auto isTableSeparator = [&](const size_t pos) noexcept -> bool {
+            const auto ch = beg[pos];
+            if (ch == L'|')
             {
-                const auto rangeEnd = std::min<size_t>(static_cast<size_t>(b.textPosition) + b.textLength, len);
-                for (size_t i = b.textPosition; i < rangeEnd; ++i)
-                {
-                    _api.rowBidiLevels[i] = b.level;
-                }
-                if (b.level & 1)
-                {
-                    _api.rowHasBidi = true;
-                }
+                return true;
+            }
+            return (builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(ch)) || BuiltinGlyphs::IsSoftFontChar(ch);
+        };
+
+        size_t pos = 0;
+        while (pos < len)
+        {
+            // Skip separators and leading spaces before the next segment.
+            while (pos < len && (beg[pos] == L' ' || isTableSeparator(pos)))
+            {
+                ++pos;
+            }
+            if (pos >= len)
+            {
+                break;
             }
 
-            // UBA Rule L4: mirror paired brackets and directional symbols on odd
-            // (RTL) levels before shaping. Builtin box-drawing glyphs are left
-            // untouched so TUI borders stay intact.
-            if (_api.rowHasBidi)
+            const size_t segStart = pos;
+            size_t segEnd = pos;
+            while (pos < len)
             {
-                for (size_t i = contentBeg; i < contentEnd; ++i)
+                if (isTableSeparator(pos))
                 {
-                    if (_api.rowBidiLevels[i] & 1)
+                    break;
+                }
+                if (beg[pos] == L' ')
+                {
+                    size_t spEnd = pos + 1;
+                    while (spEnd < len && beg[spEnd] == L' ')
                     {
-                        const auto ch = _api.bufferLine[i];
-                        if (!((builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(ch)) || BuiltinGlyphs::IsSoftFontChar(ch)))
-                        {
-                            _api.bufferLine[i] = mirrorBidiChar(ch);
-                        }
+                        ++spEnd;
+                    }
+                    // 3+ consecutive spaces act as a column/padding boundary.
+                    if (spEnd - pos >= 3 || spEnd == len || isTableSeparator(spEnd))
+                    {
+                        pos = spEnd;
+                        break;
+                    }
+                    pos = spEnd;
+                    continue;
+                }
+                ++pos;
+                segEnd = pos;
+            }
+
+            if (segEnd > segStart && mayContainBidi(beg + segStart, segEnd - segStart))
+            {
+                _api.bidiLevels.clear();
+                _api.analysisResults.clear();
+
+                const auto segLen = gsl::narrow<UINT32>(segEnd - segStart);
+                TextAnalysisSource analysisSource{ _p.userLocaleName.c_str(), beg + segStart, segLen };
+                TextAnalysisSink analysisSink{ _api.analysisResults, _api.bidiLevels };
+                THROW_IF_FAILED(_p.textAnalyzer->AnalyzeBidi(&analysisSource, 0, segLen, &analysisSink));
+
+                for (const auto& b : _api.bidiLevels)
+                {
+                    const auto rangeBeg = segStart + static_cast<size_t>(b.textPosition);
+                    const auto rangeEnd = std::min<size_t>(rangeBeg + b.textLength, segEnd);
+                    for (size_t i = rangeBeg; i < rangeEnd; ++i)
+                    {
+                        _api.rowBidiLevels[i] = b.level;
+                    }
+                    if (b.level & 1)
+                    {
+                        _api.rowHasBidi = true;
+                    }
+                }
+            }
+        }
+
+        // UBA Rule L4: mirror paired brackets and directional symbols on odd
+        // (RTL) levels before shaping. Builtin box-drawing glyphs are left
+        // untouched so TUI borders stay intact.
+        if (_api.rowHasBidi)
+        {
+            for (size_t i = 0; i < len; ++i)
+            {
+                if (_api.rowBidiLevels[i] & 1)
+                {
+                    const auto ch = _api.bufferLine[i];
+                    if (!((builtinGlyphs && BuiltinGlyphs::IsBuiltinGlyph(ch)) || BuiltinGlyphs::IsSoftFontChar(ch)))
+                    {
+                        _api.bufferLine[i] = mirrorBidiChar(ch);
                     }
                 }
             }
@@ -1293,6 +1338,56 @@ void AtlasEngine::_applyBidiVisualOrder(ShapedRow& row, const u16 y) noexcept
                 for (auto& generation : _p.colorBitmapGenerations)
                 {
                     generation.bump();
+                }
+
+                // Also remap underlines, strikethroughs, overlines, and hyperlinks
+                // into visual column space so decorations stay attached to their
+                // reordered RTL words.
+                if (!row.gridLineRanges.empty())
+                {
+                    auto newGridLines = std::vector<GridLineRange>{};
+                    newGridLines.reserve(row.gridLineRanges.size());
+                    auto mappedCols = std::vector<u16>{};
+                    for (const auto& range : row.gridLineRanges)
+                    {
+                        mappedCols.clear();
+                        const auto logFrom = static_cast<size_t>(range.from) >> shift;
+                        const auto logTo = std::min<size_t>((static_cast<size_t>(range.to) + ((size_t{ 1 } << shift) - 1)) >> shift, width);
+                        for (size_t col = logFrom; col < logTo; ++col)
+                        {
+                            const auto vis = static_cast<size_t>(row.columnToVisual[col]) << shift;
+                            if (vis < cells)
+                            {
+                                mappedCols.push_back(gsl::narrow_cast<u16>(vis));
+                                if (shift && vis + 1 < cells)
+                                {
+                                    mappedCols.push_back(gsl::narrow_cast<u16>(vis + 1));
+                                }
+                            }
+                        }
+                        if (mappedCols.empty())
+                        {
+                            continue;
+                        }
+                        std::sort(mappedCols.begin(), mappedCols.end());
+                        u16 runBeg = mappedCols[0];
+                        u16 runEnd = static_cast<u16>(runBeg + 1);
+                        for (size_t k = 1; k < mappedCols.size(); ++k)
+                        {
+                            if (mappedCols[k] == runEnd)
+                            {
+                                ++runEnd;
+                            }
+                            else if (mappedCols[k] > runEnd)
+                            {
+                                newGridLines.emplace_back(range.lines, runBeg, runEnd);
+                                runBeg = mappedCols[k];
+                                runEnd = static_cast<u16>(runBeg + 1);
+                            }
+                        }
+                        newGridLines.emplace_back(range.lines, runBeg, runEnd);
+                    }
+                    row.gridLineRanges = std::move(newGridLines);
                 }
             }
         }
